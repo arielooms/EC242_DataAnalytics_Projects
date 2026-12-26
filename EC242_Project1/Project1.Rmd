@@ -1,0 +1,414 @@
+---
+title: "Neighborhood Conditions and Public Infrastructure Associated with Rat Sightings Across New York City"
+subtitle: "Memorandum to the Office of the Mayor"
+author: "Ariel Ooms, Garrett Winn, Jaskrit Pahal"
+date: "October 3, 2026"
+output: pdf_document
+geometry: margin=1in
+fontsize: 11pt
+---
+
+```{r load, include = FALSE}
+library(tidyverse)
+library(lubridate)
+library(scales)
+library(patchwork)
+library(tigris)
+library(sf)
+library(tidycensus)
+rats_raw <- read_csv("Data/Rat_sightings.csv", na = c("", "NA", "N/A"))
+
+#og code:
+#rats_raw <- read_csv("data/Rat_sightings.csv", na = c("", "NA", "N/A"))
+
+# If you get an error that says "All formats failed to parse. No formats
+# found", it's because the mdy_hms function couldn't parse the date. The date
+# variable *should* be in this format: "04/03/2017 12:00:00 AM", but in some
+# rare instances, it might load without the seconds as "04/03/2017 12:00 AM".
+# If there are no seconds, use mdy_hm() instead of mdy_hms().
+rats_clean <- rats_raw %>%
+  rename(created_date = `Created Date`,
+         location_type = `Location Type`,
+         borough = Borough) %>%
+  mutate(created_date = mdy_hms(created_date)) %>%
+  mutate(sighting_year = year(created_date),
+         sighting_month = month(created_date),
+         sighting_day = day(created_date),
+         sighting_weekday = wday(created_date, label = TRUE, abbr = FALSE)) %>%
+  filter(borough != "Unspecified")
+```
+```{r borough, include = FALSE}
+rats_by_borough <- rats_clean %>%
+  count(borough, name = "sighting_count") 
+rats_by_borough
+
+borough_rats_bar <- rats_by_borough %>% ggplot(aes(x=borough, y=sighting_count, fill=borough)) + geom_col() + scale_fill_brewer(palette = "Set2") + labs(title="Number of Rat Sightings per New York City Borough")
+borough_rats_bar
+```
+```{r monthly, include = FALSE}
+rats_time <- rats_clean %>%
+  group_by(sighting_month, sighting_year, borough) %>%
+  summarise(number_sightings = n())
+
+rats_over_time <- rats_time %>% 
+  ggplot(aes(x=month(sighting_month, label=TRUE), y=number_sightings, color=borough, group=borough)) + 
+  geom_line() + facet_wrap(~ sighting_year, ncol=4)  + 
+  theme_minimal() + theme(axis.text.x = element_text(angle = 45, vjust = 0.7))  + 
+  labs(title="Rat Sightings Over Time (Month and Year)", x="Month", y="Number of Sightings") + scale_color_viridis_d()
+rats_over_time
+```
+```{r yearly, include = FALSE}
+rats_by_year <- rats_clean %>%
+  filter(sighting_year != 2026) %>%
+  group_by(sighting_year, borough) %>%
+  summarise(number_sightings = n())
+
+
+borough_cols <- setNames(
+  viridisLite::magma(5, direction = -1, begin = 0, end = 0.85),
+  c("BRONX", "BROOKLYN", "MANHATTAN", "QUEENS", "STATEN ISLAND")
+)
+
+
+borough_cols["QUEENS"] <- "#267373"  
+
+rats_over_years <- rats_by_year %>% 
+  ggplot(aes(x = sighting_year, y = number_sightings, color = borough, group = borough)) +
+  geom_line(linewidth = 1) +
+  scale_color_manual(
+  values = borough_cols,
+  labels = c("BRONX" = "Bronx", "BROOKLYN" = "Brooklyn", "MANHATTAN" = "Manhattan",
+             "QUEENS" = "Queens", "STATEN ISLAND" = "Staten Island")
+) +
+  geom_vline(xintercept = 2023.25, color = "blue", linetype = "dashed", linewidth = 1) +
+  annotate("text", x = 2023.25, y = 1150, label = "Director of Rodent Mitigation Appointed",
+           color = "blue", angle = 90, hjust = 1.2) +
+  labs(title = "Rat Sightings in New York City 2010-2025",
+       x = "Year", y = "Number of Sightings", color = "Borough",
+       caption = "Figure 1. Annual rat sightings by borough, 2010 to 2025.\nThe dashed line marks the appointment of the Director of Rodent Mitigation in April 2023.") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, vjust = 0.7))
+
+rats_over_years
+```
+```{r spatial, include = FALSE, results = 'hide'}
+# load in geometry for the state of new york
+NY = tigris::states(cb = TRUE) %>% dplyr::filter(STUSPS=='NY')
+ggplot() + geom_sf(data = NY, col = 'gray50')
+
+# load in geometry for the census tracts of new york
+nyc_census_tracts <- tracts(state = "NY", cb = TRUE) 
+# Download all counties for NY and filter for NYC
+nyc_boroughs <- counties(state = "NY", cb = TRUE) %>% 
+  filter(NAME %in% c("New York", "Kings", "Bronx", "Queens", "Richmond")) # FIPS codes for the boroughs
+
+rats_full_data <- rats_clean %>%
+  count(borough, name = "sighting_count") %>%
+  mutate(NAME = case_when(
+    borough == "BRONX" ~ "Bronx",
+    borough == "MANHATTAN" ~ "New York",
+    borough == "BROOKLYN" ~ "Kings",
+    borough == "QUEENS" ~ "Queens",
+    borough == "STATEN ISLAND" ~ "Richmond"
+  ))
+
+
+merged_spatial_data <- nyc_boroughs %>%
+  left_join(rats_full_data, by = "NAME")
+
+#bringing in data for each litter basket in New York
+litter_baskets <- read_csv('Data/litter_baskets.csv')
+
+
+litter_baskets_spatial <- st_as_sf(
+  litter_baskets,
+  coords = c("Longitude", "Latitude"),  # x (lon) first, then y (lat)
+  crs = 4326                            # WGS84, standard for lat/lon
+)
+
+
+rats_spatial <- rats_clean %>%
+  filter(!is.na(Latitude), !is.na(Longitude)) %>%
+  st_as_sf(
+    coords = c("Longitude", "Latitude"),  # x (lon) first, then y (lat)
+    crs = 4326                            # WGS84, standard for lat/lon
+)
+
+
+st_crs(nyc_boroughs)
+st_crs(rats_spatial)
+st_crs(litter_baskets_spatial)
+
+#reproject rats and litter to boroughs crs 
+rats_spatial <- rats_spatial %>%
+  st_transform(crs=4269)
+litter_baskets_spatial <- litter_baskets_spatial %>%
+  st_transform(crs=4269)
+
+rats_spatial <- rats_spatial[nyc_boroughs, ]
+
+rats_points_map <- ggplot()  + geom_sf(data=nyc_boroughs, aes(fill=NAME))+ geom_sf(data=rats_spatial, size=0.1, alpha=0.3)
+
+
+trash_baskets_points_map <- ggplot()  + geom_sf(data=nyc_boroughs, aes(fill=NAME))+ geom_sf(data=litter_baskets_spatial, size=0.1, alpha=0.3)
+
+trash_baskets_points_map + rats_points_map
+```
+```{r tracts, include = FALSE, results = 'hide'}
+rats_spatial <- rats_clean %>%
+  filter(!is.na(Latitude), !is.na(Longitude)) %>%
+  st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326) %>%
+  st_transform(st_crs(nyc_census_tracts))
+
+nyc_census_tracts <- nyc_census_tracts[nyc_boroughs, ]
+
+tract_counts <- function(pts) {
+  counts <- st_join(pts, nyc_census_tracts["GEOID"], join = st_intersects) %>%
+    st_drop_geometry() %>%
+    filter(!is.na(GEOID)) %>%
+    count(GEOID, name = "RatCount")          # no sighting_year here
+
+  nyc_census_tracts %>%
+    select(GEOID) %>%
+    left_join(counts, by = "GEOID") %>%
+    mutate(RatCount = coalesce(RatCount, 0L))
+}
+
+total_tracts_rats    <- tract_counts(rats_spatial)
+before23_tracts_rats <- tract_counts(filter(rats_spatial, sighting_year < 2023))
+after23_tracts_rats  <- tract_counts(filter(rats_spatial, sighting_year >= 2023))
+
+plot_rats <- function(data, label) {
+  ggplot(data) +
+    geom_sf(aes(fill = RatCount), color = NA) +
+    scale_fill_viridis_c(
+      option = "magma", direction = -1, trans = "log1p",
+      name = label,
+      breaks = c(0, 10, 50, 200, 800, 1600),
+      labels = scales::label_comma()
+    ) +
+    guides(fill = guide_colorbar(barheight = unit(5, "cm"), barwidth = unit(0.5, "cm"))) +
+    theme_void()
+}
+
+all_rats_by_tract_p    <- plot_rats(total_tracts_rats,    "Rat sightings")
+
+rats_by_tract_before23 <- plot_rats(before23_tracts_rats, "Rat Sightings 2010-2022")
+rats_by_tract_after23  <- plot_rats(after23_tracts_rats,  "Rat Sightings 2023-2026")
+
+
+st_crs(nyc_boroughs)
+st_crs(rats_spatial)
+st_crs(litter_baskets_spatial)
+st_crs(nyc_census_tracts)
+
+litter_baskets_spatial <- litter_baskets_spatial %>%
+  st_transform(crs=4269)
+
+counts_baskets_by_census <- st_join(litter_baskets_spatial, nyc_census_tracts, join = st_intersects) %>%
+  st_drop_geometry() %>%                  # Remove geometry for fast aggregation
+  count(GEOID, name = "BasketCount") 
+
+tracts_baskets <- nyc_census_tracts %>%
+  left_join(counts_baskets_by_census, by = "GEOID") %>%
+  mutate(basket_count = coalesce(BasketCount, 0L))
+
+baskets_by_tract_p <- ggplot() + geom_sf(data=tracts_baskets, aes(fill=basket_count))+ 
+  scale_fill_viridis_c(option = "magma", direction = -1,
+                       trans = "log1p",
+                       breaks = c(0, 10, 50, 250, 1000),
+                       name = "Litter Basket locations") + 
+    guides(fill = guide_colorbar(barheight = unit(5, "cm"), barwidth = unit(0.5, "cm")))+ labs(title="Litter Basket Distribution in New York City", caption='Figure 4. Public litter baskets by census tract.') + theme_void() +
+  theme(plot.title = element_text(hjust = 0.9)) 
+
+
+
+
+nyc_counties <- c("005", "047", "061", "081", "085")  # Bronx, Kings, New York, Queens, Richmond
+years_before23 <- 2010:2022
+years_after23 <- 2023:2024
+years_all <- 2010:2024
+
+NY_vacancy_before23 <- map_dfr(years_before23, function(y) {
+  get_acs(
+    geography    = "tract",
+    variables    = c(Vacancies = "B25002_003"),
+    year         = y,
+    survey       = "acs5",
+    output       = "wide",
+    state        = "36",
+    county       = nyc_counties,
+    geometry     = TRUE,
+    progress_bar = FALSE
+  ) %>%
+    mutate(year = y)
+}) %>%
+  arrange(GEOID, year)
+
+NY_vacancy_after23 <- map_dfr(years_after23, function(y) {
+  get_acs(
+    geography    = "tract",
+    variables    = c(Vacancies = "B25002_003"),
+    year         = y,
+    survey       = "acs5",
+    output       = "wide",
+    state        = "36",
+    county       = nyc_counties,
+    geometry     = TRUE,
+    progress_bar = FALSE
+  ) %>%
+    mutate(year = y)
+}) %>%
+  arrange(GEOID, year)
+
+NY_vacancy_alltime <- map_dfr(years_all, function(y) {
+  get_acs(
+    geography    = "tract",
+    variables    = c(Vacancies = "B25002_003"),
+    year         = y,
+    survey       = "acs5",
+    output       = "wide",
+    state        = "36",
+    county       = nyc_counties,
+    geometry     = TRUE,
+    progress_bar = FALSE
+  ) %>%
+    mutate(year = y)
+}) %>%
+  arrange(GEOID, year)
+
+vacancies_by_tract_before23 <- ggplot() + geom_sf(data=NY_vacancy_before23, aes(fill=VacanciesE)) + 
+  scale_fill_viridis_c(option = "magma", direction = -1,
+                       trans = "log1p",
+                       breaks = c(0, 10, 50, 250, 1000),
+                       name = "Vacant Houses") +
+  theme_void()
+
+vacancies_by_tract_after23 <- ggplot() + geom_sf(data=NY_vacancy_after23, aes(fill=VacanciesE)) + 
+  scale_fill_viridis_c(option = "magma", direction = -1,
+                       trans = "log1p",
+                       breaks = c(0, 10, 50, 250, 1000),
+                       name = "Vacant Houses") +
+  theme_void() 
+
+vacancies_by_tract_alltime <- ggplot() + geom_sf(data=NY_vacancy_alltime, aes(fill=VacanciesE)) + 
+  scale_fill_viridis_c(option = "magma", direction = -1,
+                       trans = "log1p",
+                       breaks = c(0, 10, 50, 250, 1000),
+                       name = "Vacant Houses") + 
+    guides(fill = guide_colorbar(barheight = unit(5, "cm"), barwidth = unit(0.5, "cm"))) + labs(title="Vacant Homes in New York City",caption="Figure 3. Vacant housing units by census tract.
+       (American Community Survey five-year estimates)") + theme_void() +
+  theme(plot.title = element_text(hjust = 0.9)) 
+
+vacancies_by_tract_after23
+
+vacancies_by_tract_alltime
+baskets_by_tract_p
+
+rats_by_tract_after23
+
+all_rats_by_tract_p
+
+rats_patch_before_after <- rats_by_tract_before23 + rats_by_tract_after23 + 
+  plot_annotation(
+    title="Rat Sightings Before and After Director of Rodent Mitigation Appointment",
+    caption="Figure 2. Rat sightings by census tract before 2023 (left) and from 2023 onward (right).",
+    theme = theme(plot.title = element_text(vjust = 6.5, hjust=0.5, face = "bold", size=22), plot.caption=element_text(vjust=-2, size=15) ))
+```
+
+## Part 1: The Rat Problem
+
+### Summary
+
+New York citizens filed more than 290,000 rat sighting reports to 311 between January 2010 and August 2026. Sightings rose steadily through the 2010s and surged in 2021 and 2022, when the city logged about 26,500 reports in a single year. In April 2023 the city appointed a Director of Rodent Mitigation and began requiring trash to go out in lidded containers. Sightings held near their peak in 2023 and 2024, then fell about 20% in 2025, to roughly 19,900. Reports are concentrated in specific neighborhoods, mostly in Brooklyn, Manhattan and the Bronx. This memo examines where sightings occur and how they line up with neighborhood conditions and public infrastructure, specifically vacant housing and public litter baskets.
+
+
+```{r fig1}
+rats_over_years
+```
+
+### Where Rats Are Reported and Sightings Over Time
+
+Brooklyn accounts for the most sightings of any borough, with about 107,000 reports since 2010, followed by Manhattan (~75,700), the Bronx (~51,600) and Queens (~45,300). Staten Island has far fewer, at about 11,000 reports. These totals partly reflect population; Brooklyn and Queens are the two largest boroughs, but Queens reports less than half as many sightings as Brooklyn and fewer than the Bronx, which has about 900,000 fewer residents. Rat activity is therefore not simply a function of borough size.
+
+Figure 1 shows annual sightings in each borough from 2010 through 2025; 2026 is left out because only part of the year is available and obscures the trends. Brooklyn and Manhattan drive the citywide trend. Brooklyn's sightings roughly tripled, from about 3,400 in 2010 to more than 10,000 reports a year consistently for 2022 through 2024. Manhattan peaked at about 7,500 in 2022. After the Director of Rodent Mitigation was appointed, sightings did not fall right away. Brooklyn and Queens reached their highest levels in 2023 and 2024. The decline came in 2025, when Brooklyn fell to about 7,300 and Manhattan to about 5,300. Staten Island stayed between roughly 550 and 800 sightings a year throughout.
+
+
+```{r, fig.width=12, fig.height=6}
+rats_patch_before_after
+```
+
+### Sightings by Neighborhood
+
+Figure 2 splits the rat sighting counts into two time periods, before 2023 and from 2023 onward. The before period covers 13 years and the after period about three and a half, so the after map is lighter overall, however a useful pattern can be observed. The same neighborhoods remain the hotspots after 2023. Even after measures were put in place to limit rats access to garbage, many census tracts saw little to no change in the number of rats spotted. This indicates something else may be driving the rats location preference. 
+
+
+```{r fig3}
+vacancies_by_tract_alltime
+```
+
+### Neighborhood Conditions and Public Infrastructure
+
+Areas with lots of empty or abandoned buildings could provide ample shelter for rats to live and reproduce in, as well as go uncleaned and collect garbage over time, further allowing rats to thrive. 
+Figure 3 maps the number of vacant housing units in each census tract from the American Community Survey. Vacant lots, vacant buildings and construction sites are the reported location for about 6% of sightings. Compared to the maps shown in Figure 2, census tracts with a higher number of vacant buildings appear to align with tracts experiencing high levels of rat sightings. 
+
+
+```{r fig6}
+baskets_by_tract_p 
+```
+
+While the mitigation tactics imposed on New York City placed emphasis on property owners keeping their trash well contained, public litter collection can still pose a problem. Public litter baskets are the city's most visible waste infrastructure, and are not typically closed off by lids. These baskets are typically emptied multiple times per week, but in a city as populated and busy as New York City, it remains very possible for the bins to fill up quicker than they can be collected. Figure 4 shows where the city's roughly 20,000 litter baskets are. About 40% are in Manhattan, and the rest line commercial corridors in the other boroughs. Many of the tracts with the most baskets, especially in Manhattan, also have high rat sighting counts. Baskets are placed where foot traffic and food waste are heaviest, so they mark places where waste builds up and where containment matters most.
+
+
+### Policy Recommendations
+
+Rat sightings are not a simple matter of where the most people are or how well building owners contain their trash. 
+One major focus should be on areas with a high proportion of vacant homes and buildings. These sites provide rats with shelter, especially given that many buildings remain vacant for long periods of time and go untouched by humans for just as long. Implementing policies enforcing that vacant homes must be properly sealed off, checked on and exterminated often, and dealt with by demolition or sale within a certain period of time could drastically reduce the rat populations in these areas relying on these unoccupied spaces for survival.
+Another policy could be implemented regarding how public waste baskets are handled. Where possible, lids should be added to public bins and all waste baskets should be monitored to identify baskets that go uncollected for too long and begin piling up, enticing more rats to stay near those baskets. 
+Overall, the focus should no longer just be on how garbage goes out on an owner's front lawn on collection day. Emphasis must be placed on neighborhoods struggling with abandoned and vacant homes as well as shifting focus toward public trash collection. 
+
+
+
+
+
+
+
+### Data Sources
+Vacant Housing: American Census Bureau (variable B25002 Occupancy Status) https://data.census.gov/table?q=vacant
+
+Rat Sightings: NYC Open Data https://data.cityofnewyork.us/Social-Services/rat-sightings/gj6a-xguv/data_preview
+
+Litter Baskets: NYC Open Data https://data.cityofnewyork.us/Environment/DSNY-Litter-Basket-Inventory/8znf-7b2c/data_preview
+
+
+
+
+## Part 2: Data Hunting
+
+### 1. Daily Census Tract-Level PM2.5 Concentrations, 2016–2020
+
+**Source:** Centers for Disease Control and Prevention (CDC), National Environmental Public Health Tracking Network  
+**Link:** 
+https://data.cdc.gov/Environmental-Health-Toxicology/Daily-Census-Tract-Level-PM2-5-Concentrations-2016/96sd-hxdt/about_data  
+**Unit of observation:** census tract–day  
+**Approximate rows:** 136 million and 9 columns
+
+Our group is interested in this data because it models daily PM2.5 levels from the EPA's Downscaler model for nearly every census tract in the country, which lets us study air pollution at the neighborhood level. With it, we could ask which tracts regularly exceed EPA air quality standards, how pollution changes by season and region, and whether high pollution days are concentrated in certain communities. Since it uses census tract codes, it can be joined with the poverty data below.
+
+### 2. Poverty Status in the Past 12 Months (S1701)
+
+**Source:** U.S. Census Bureau, American Community Survey 5-Year Estimates  
+**Link:** https://data.census.gov/table/ACSST5Y2020.S1701?q=S1701  
+**Unit of observation:** census tract  
+**Approximate rows:** 69 rows and 7 columns
+
+We are interested in this data because it measures poverty rates for each census tract broken down by age, race, education, and employment, and its 2016–2020 timeframe matches the PM2.5 data.  Something we could ask is whether higher poverty tracts face more air pollution, whether that relationship differs by race or between urban and rural areas and whether poverty rates can help predict a tract's pollution levels.
+
+### 3. Building Violations
+
+**Source:** City of Chicago, Department of Buildings (Chicago Data Portal)  
+**Link:** https://data.cityofchicago.org/Buildings/Building-Violations/22u3-xenr  
+**Unit of observation:** individual building code violation  
+**Approximate rows:** 26 rows and over 2 million columns 
+
+This data interests us since it records building code violations with dates and longitude and latitude, giving us a measure of housing quality that we can map onto census tracts and merge with the other two datasets.  We could ask whether code violations cluster in high poverty tracts, whether neighborhoods with poor housing also have worse air quality, and whether poverty and pollution can predict which tracts receive the most violations. 

@@ -1,0 +1,494 @@
+---
+title: "Media College Major Recommendations and True Predictors of Financial Success"
+author: "Ariel Ooms"
+date: "2026-12-14"
+output:
+  pdf_document:
+    latex_engine: xelatex
+header-includes:
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+```{r libraries}
+library(tidyverse)
+library(tidycensus)
+library(matrixStats)
+library(ggrepel)
+library(scales)
+library(glmnet)
+library(Matrix)
+```
+
+# Memo
+
+Over time, the media and news outlets have provided their fair share of opinions on the undergraduate majors that are worth the time and the money. These opinions are based on a variety of factors including unemployment rates, future regret, and even the state of the world and current events. However, nearly every single opinion was based on one specific factor: income. The value of a degree has been limited down to one simple statistic, how much money a person makes. Whether it be one year post-graduation or over their entire lifetime, money matters. While these pieces of media indicate a direct relationship between college major and income, this analysis had three overall objectives. One, does the media's recommendations match the truth, as in do the majors they recommend actually make the most money? Two, how do the media's recommendations match income growth over a person’s career? Three, what does predict income, is it major alone or do other factors play a more important role? After running a predictive model, the major of a student is deemed important, but there are other factors ranked higher for predicting income including Hispanic origin, age, sex, race, and the type of work one does such as government or non-profit work. So while oftentimes the media frames a student’s major as the primary determinant of future financial success, the model argues that other factors matter more. 
+
+
+# Data
+
+  The primary dataset used for the analysis was Public Use Microdata Sample (PUMS) data from the United States Census Bureau's American Community Survey (ACS). Three PUMS datasets were collected in total, the one-year surveys for 2017, 2021, and 2024 to conduct analysis over the last decade. Each dataset contains information about an individual's salary, age, major in college, race, sex, and occupation. The dataset was filtered to only include those who earned a bachelor's degree as their highest level of education as that is the population we are interested in. Additionally, only individuals that had an annual wage over $1,000 were kept and the rest were dropped as we were only interested in those who earned an income. Individuals whose major was not specified or was listed as "General Education" were also removed from the analytic sample as those observations would not contribute to the analysis on college majors. Majors were then aggregated into larger major groups to make the data coarser and simpler to analyze and interpret. For example, any majors related to physics, biology, chemistry, or other sciences were all placed into the Natural Sciences major group. The most common major group was Business across all three time periods, while the least common was Math.
+
+  The secondary datasets collected serve the purpose of evaluating what news outlets recommended as well as if anyone took those recommendations to heart. A completion dataset was collected for each of the three years of interest that included for each major how many degrees were distributed. This data came from the National Center for Education Statistics (NCES). The completion datasets aggregated the majors into major groups in the same way that was done for the PUMS datasets.  The third dataset includes the data on news sources and their recommendations on college majors. A total of 17 articles were analyzed from differing years spanning the decade of interest. Both majors that the articles recommended a student pursue as well as majors they do not suggest students pursue were collected, and then once again aggregated into the same groups the previous two datasets follow. Engineering across the entire decade was most highly recommended, while news outlets most commonly told students they should not major in education. Majors that were neither recommended nor not recommended were omitted or shown in gray in visualizations to indicate neutrality. The average media rating for each major was just slightly positive.
+
+The three PUMS datasets from different years were bound together, after converting all wages into 2024 US dollars. The PUMS dataset, the media dataset, and the completion dataset were all compressed into one dataset by major group and year and then merged based on those two keys, so each observation is a major group and year, with information on the number of completions, article recommendations, and median income. The dataset used for the predictive model is just the bounded together PUMS datasets which has a total of 912,206 observations, that includes full-time workers with a bachelor's degree. A 150,000 person random subsample of these observations was used for analysis. The median wage within the PUMS dataset after enforcing the exclusion criteria was about $70,000 and the median age of people included was 42.  
+
+
+```{r}
+#function for making aggregated major groups
+make_major_groups <- function(labels) {
+  x <- str_to_lower(labels)
+  case_when(
+    str_detect(x, "education|teach|pedagog")                                   ~ "Education",
+    str_detect(x, "communications?(?! disorder)|journal|media|broadcast|radio") ~ "Communications",
+    str_detect(x, "engineer|computer|architect|construct|planning|information|cyber") ~ "Engineering",
+    str_detect(x, "\\bmath|statistic|actuar")                                 ~ "Math",
+    str_detect(x, "health|medic|nurs|pharma|neuro|dentist|dental|optom|therap|clinical|veterinar|communication disorder|social work|nutrition|exercise|kinesiolog") ~ "Health",
+    str_detect(x, "parks|recreation|fitness|crimin|\\blaw\\b|legal|fire|homeland|police|protective|public|human services|hospitality|military") ~ "Public Service",
+    str_detect(x, "agri|farm|animal|plant|soil|food|forest|natural resource|conservation|agro|horticult|livestock|dairy|crop") ~ "Agriculture",
+    str_detect(x, "business|account|econ|financ|market|advertis|human resource|commerc|operations|management|real estate|insurance|entrepreneur") ~ "Business",
+    str_detect(x, "psycholog|sociolog|anthropolog|political|social science|international|family|consumer|archaeolog") ~ "Social Sciences",
+    str_detect(x, "\\barts?\\b|visual|performing|music|drama|theat|dance|design|culinary|cosmetolog|fashion|film|creative writing|studio|photograph") ~ "Arts",
+    str_detect(x, "humanit|ethnic|history|philosoph|theolog|religio|foreign|spanish|french|german|gender|english|literature|linguistic|classics|librar") ~ "Humanities",
+    str_detect(x, "bio|chem|physic|environ|geo|ecolog|meteor|zoolog|genetic|ocean|botan|astronom|atmospher|earth|science") ~ "Natural Sciences",
+    .default = "Other"
+  )
+}
+
+#coverting all years to 2024 dollar
+cpi_2024_factor <- c(`2017` = 313.689 / 245.120,
+                     `2021` = 313.689 / 270.970,
+                     `2024` = 1)
+
+#function for pulling each year of PUMS data
+pull_pums <- function(yr) {
+  raw_file <- paste0("US_pums_", yr, ".rds")
+  # Weeks worked: banded WKW through 2018, exact WKWN from 2019 on
+  wk_var   <- if (yr <= 2018) "WKW" else "WKWN"
+  needed   <- c("WKHP", wk_var, "HISP", "COW")   # added for the predictive model
+
+  raw <- NULL
+  if (file.exists(raw_file)) {
+    raw <- readRDS(raw_file)
+    if (!all(needed %in% names(raw))) raw <- NULL   # older file lacks the new variables: re-pull once
+  }
+  if (is.null(raw)) {
+    raw <- get_pums(variables = c("FOD1P", "WAGP", "PUMA", "SEX", "AGEP", "SCHL", "RAC1P", "OCCP",
+                                  "HISP", "COW", "WKHP", wk_var),
+                    state = "all", year = yr, survey = "acs1", recode = TRUE)
+    saveRDS(raw, raw_file)
+  }
+
+  st_col <- intersect(c("ST", "STATE"), names(raw))[1]
+  if (is.na(st_col)) stop("No state column found in the PUMS pull; check names(raw).")
+
+  out <- raw %>%
+    filter(SCHL_label == "Bachelor's degree",
+           !is.na(FOD1P_label),
+           !FOD1P_label %in% c("General Education", "NA")) %>%
+    transmute(
+      time        = yr,
+      major_group = make_major_groups(FOD1P_label),
+      wage        = as.numeric(WAGP),
+      wage_2024   = as.numeric(WAGP) * cpi_2024_factor[[as.character(yr)]],
+      weight      = as.numeric(PWGTP),
+      age         = as.numeric(AGEP),
+      sex         = if_else(SEX == "1", "Male", "Female"),
+      race        = case_when(RAC1P == "1" ~ "White",
+                              RAC1P == "2" ~ "Black",
+                              RAC1P == "6" ~ "Asian",
+                              .default = "Other or Multiracial"),
+      hispanic    = case_when(HISP == "01" ~ "Non-Hispanic",
+                              !is.na(HISP) ~ "Hispanic",
+                              .default = "Not Reported"),
+      cow_group   = case_when(COW == "1" ~ "Private For-Profit",
+                              COW == "2" ~ "Nonprofit",
+                              COW %in% c("3", "4", "5") ~ "Government",
+                              COW %in% c("6", "7") ~ "Self-Employed",
+                              .default = "Other or Not Reported"),
+      state       = as.character(.data[[st_col]]),
+      wkhp        = as.numeric(WKHP),   # usual hours per week
+      # Weeks worked in the past 12 months. 2017 only has bands, so use band midpoints there.
+      wkwn        = if (wk_var == "WKWN") {
+                      as.numeric(WKWN)
+                    } else {
+                      case_when(as.character(WKW) == "1" ~ 51,
+                                as.character(WKW) == "2" ~ 48.5,
+                                as.character(WKW) == "3" ~ 43.5,
+                                as.character(WKW) == "4" ~ 33,
+                                as.character(WKW) == "5" ~ 20,
+                                as.character(WKW) == "6" ~ 7,
+                                .default = NA_real_)
+                    }
+    )
+  out
+}
+
+min_wage <- 1000  # floor that excludes token earnings; documented assumption
+#creates age groups
+pums_all <- map_dfr(c(2017, 2021, 2024), pull_pums) %>%
+  mutate(earner   = wage >= min_wage & age >= 25 & age <= 64,
+         age_band = cut(age, breaks = c(24, 34, 44, 54, 64),
+                        labels = c("25-34", "35-44", "45-54", "55-64")))
+
+saveRDS(pums_all, "pums_all.rds")
+pums_all <- readRDS("pums_all.rds")
+#keeps only those who are earning money in the dataset
+earners <- filter(pums_all, earner)
+
+#loads in completion dataset
+read_completions <- function(yr) {
+  read.csv(paste0("c", yr, "_a.csv")) %>%
+    filter(as.numeric(AWLEVEL) == 5,
+           !as.character(CIPCODE) %in% c("99", "99.0000")) %>%
+    mutate(major_group = make_major_groups(MajorName)) %>%
+    group_by(major_group) %>%
+    summarise(completions = sum(CTOTALT, na.rm = TRUE), .groups = "drop") %>%
+    mutate(time = yr)
+}
+
+completions_panel <- map_dfr(c(2017, 2021, 2024), read_completions) %>%
+  filter(major_group != "Other") %>%
+  group_by(time) %>%
+  mutate(comp_share = completions / sum(completions)) %>%
+  ungroup()
+
+#loads in article dataset
+articles <- read.csv("MajorRecs.csv")
+rec_basis <- NULL   # e.g., "Income"; check unique(articles$BasedOn) first
+
+if (!is.null(rec_basis)) articles <- filter(articles, BasedOn %in% rec_basis)
+
+media_panel <- articles %>%
+  mutate(Recommended = str_trim(Recommended),
+         major_group = make_major_groups(Major),
+         time = case_when(Year >= 2014 & Year <= 2018 ~ 2017,
+                          Year >= 2019 & Year <= 2022 ~ 2021,
+                          Year >= 2023                ~ 2024)) %>%
+  filter(!is.na(time), major_group != "Other") %>%
+  group_by(major_group, time) %>%
+  summarise(n_mentions  = n(),
+            n_yes       = sum(Recommended == "Yes", na.rm = TRUE),
+            n_no        = sum(Recommended == "No",  na.rm = TRUE),
+            media_index = (n_yes - n_no) / n_mentions,
+            .groups = "drop")
+
+
+earnings_panel <- earners %>%
+  filter(major_group != "Other") %>%
+  group_by(major_group, time) %>%
+  summarise(n_workers    = n(),
+            median_wage  = weightedMedian(wage_2024, w = weight),
+            .groups = "drop")
+
+#final merged dataset on major group and time key
+panel <- expand_grid(major_group = sort(setdiff(unique(pums_all$major_group), "Other")),
+                     time = c(2017, 2021, 2024)) %>%
+  left_join(earnings_panel,    by = c("major_group", "time")) %>%
+  left_join(completions_panel, by = c("major_group", "time")) %>%
+  left_join(media_panel,       by = c("major_group", "time")) %>%
+  mutate(across(c(n_mentions, n_yes, n_no), ~ replace_na(.x, 0)),
+         comp_share = replace_na(comp_share, 0)) %>%
+  mutate(media_cat = factor(case_when(media_index > 0 ~ "Recommended",
+                                      media_index < 0 ~ "Not Recommended",
+                                      .default = "Mixed or Little Coverage"),
+                            levels = c("Recommended", "Mixed or Little Coverage", "Not Recommended")),
+         period = factor(time, levels = c(2017, 2021, 2024),
+                         labels = c("2017",
+                                    "2021",
+                                    "2024")))
+
+
+
+```
+
+
+
+# Analysis with Visuals 
+
+```{r}
+#overall theme and color palette
+theme_proj <- function() {
+  theme_minimal(base_size = 12) +
+    theme(plot.title = element_text(face = "bold", size = 15),
+          plot.subtitle = element_text(color = "grey30", margin = margin(b = 8)),
+          plot.caption = element_text(color = "grey40", hjust = 0, size = 9),
+          legend.position = "bottom",
+          panel.grid.minor = element_blank(),
+          plot.caption.position = "plot",
+          strip.text = element_text(face = "bold", size = 11))
+}
+
+media_pal <- c("Recommended"             = "#0072B2",
+               "Mixed or Little Coverage" = "#7F7F7F",
+               "Not Recommended"         = "#E69F00")
+src_caption <- "Sources: ACS 1-Year PUMS (U.S. Census Bureau)\nIPEDS Completions (NCES)\nClassified U.S. News Articles."
+```
+
+
+### Figure 1: Media Recommendations and True Earnings 
+
+```{r fig1, fig.width = 12, fig.height = 7}
+panel_media <- drop_na(panel, media_index) %>%
+  group_by(period, media_index) %>%
+  arrange(median_wage, .by_group = TRUE) %>%
+  mutate(tied = n() > 1,
+         lab_nudge = case_when(tied & row_number() %% 2 == 0 ~  0.14,
+                               tied                          ~ -0.14,
+                               media_index >= 0              ~  0.08,
+                               .default = -0.08)) %>%
+  ungroup()
+ggplot(panel_media, aes(x = median_wage, y = media_index)) +
+  geom_hline(yintercept = 0, color = "grey75") +
+  geom_smooth(method = "lm", se = FALSE, color = "grey35",
+              linetype = "dashed", linewidth = 0.6) +
+  geom_point(aes(color = media_cat), size = 3) +
+  geom_text_repel(aes(label = major_group, color = media_cat),
+                  size = 3.2,
+                  nudge_y = panel_media$lab_nudge,
+                  box.padding = 0.6, point.padding = 0.4, force = 3,
+                  min.segment.length = 0, segment.color = "grey65", segment.size = 0.3,
+                  max.overlaps = Inf, seed = 1, show.legend = FALSE) +
+  facet_wrap(~ period) +
+  scale_x_continuous(breaks = seq(50000, 150000, by = 20000),
+                     labels = label_dollar(scale = 1e-3, suffix = "K")) +
+  scale_y_continuous(expand = expansion(mult = 0.2)) +
+  scale_color_manual(values = media_pal, name = "Media Verdict") +
+  labs(title = "Media Recommendations and True Earnings by Major",
+       subtitle="Dashed line represents a linear fit",
+       x = "Median Annual Wage, 2024 Dollars",
+       y = "Media Recommendation Index (−1 to +1)",
+       caption=src_caption) +
+  theme_proj()
+```
+
+Across all three time periods included in the analysis, the media’s recommendations follow somewhat closely with actual income associated with each major. Highly recommended majors like engineering, business, and natural sciences are all also on the higher end of median salary. Education, arts, and humanities are all consistently recommended against by news outlets and are also consistently some of the lowest earners. Few majors do not follow the media’s predictions, including social sciences, which receives inconsistent reviews from the media while students who major in it actually see relatively high incomes. Overall, the media’s recommendations on the majors that make the most fit closely with the true incomes of each degree. 
+
+### Figure 2: Income Growth by Major 
+
+The media makes its recommendations primarily based on income and how much money a person with a particular degree will make. However, it is often not specified if the media is considering income a year out of college or a decade out of school. Some degrees might start out making very little but grow quickly with just a few years of experience. On the other hand, some majors might make a large income right out of the gate, but quickly reach a plateau. Students considering majors likely should think beyond just the first few years out of college and look at the possible growth over their entire career. 
+
+
+```{r fig3, fig.width = 9, fig.height = 5.5}
+lifecycle <- earners %>%
+  filter(time == 2024, major_group != "Other", age_band %in% c("25-34", "45-54")) %>%
+  group_by(major_group, age_band) %>%
+  summarise(med = weightedMedian(wage_2024, w = weight), .groups = "drop") %>%
+  pivot_wider(names_from = age_band, values_from = med) %>%
+  rename(early = `25-34`, mid = `45-54`) %>%
+  mutate(growth = mid / early - 1) %>%
+  left_join(panel %>% filter(time == 2024) %>% select(major_group, media_cat),
+            by = "major_group")
+
+ggplot(lifecycle, aes(y = fct_reorder(major_group, mid))) +
+  geom_segment(aes(x = early, xend = mid, color = media_cat),
+               linewidth = 1, arrow = arrow(length = unit(0.15, "cm"), type = "closed")) +
+  geom_point(aes(x = early, color = media_cat), size = 2.5) +
+  geom_text(aes(x = mid, label = percent(growth, accuracy = 1, prefix = "+")),
+            hjust = -0.35, size = 3.2, color = "grey20") +
+  scale_x_continuous(labels = label_dollar(scale = 1e-3, suffix = "K"),
+                     expand = expansion(mult = c(0.05, 0.15))) +
+  scale_color_manual(values = media_pal, name = "2024 Media Verdict") +
+  labs(title = "Annual Income Growth Across the Career",
+       subtitle = "Median wage at ages 25–34 (dot) to ages 45–54 (arrowhead), with percent growth",
+       x = "Median Annual Wage, 2024 Dollars", y = NULL, caption=src_caption) + theme_proj() +
+  guides(color = guide_legend(title.position = "top", title.hjust = 0.5))
+```
+
+Engineering and natural sciences see by far the most growth over a twenty year career, which also lines up with the media recommendations. However, other highly recommended majors such as health, business, and math see a similar growth to those that are not often recommended including the arts and humanities. While the highly recommended majors still earn a higher income than those in the arts, the growth is quite similar and the difference in salaries is not as wide as one might expect. Most majors saw a similar growth over twenty years, other than education which saw by far the least amount of growth and across the board has one of the lowest median salaries. 
+
+
+### Figure 3: Students' Response to Pay and the Media
+
+```{r fig2, fig.width = 9, fig.height = 5.5}
+media_pooled <- panel %>%
+  group_by(major_group) %>%
+  summarise(mentions = sum(n_mentions),
+            media_index_all = (sum(n_yes) - sum(n_no)) / mentions,
+            .groups = "drop") %>%
+  mutate(media_cat_all = factor(case_when(media_index_all > 0 ~ "Recommended",
+                                          media_index_all < 0 ~ "Not Recommended",
+                                          .default = "Mixed or Little Coverage"),
+                                levels = levels(panel$media_cat)))
+
+change_df <- panel %>%
+  filter(time %in% c(2017, 2024)) %>%
+  group_by(major_group) %>%
+  summarise(d_share = (comp_share[time == 2024] - comp_share[time == 2017]) * 100,
+            wage_growth = (median_wage[time == 2024] / median_wage[time == 2017] - 1) * 100,
+            .groups = "drop") %>%
+  left_join(media_pooled, by = "major_group")
+
+# Numbers to quote in the memo (12 major groups, so treat as descriptive)
+invisible(change_df %>%
+  summarise(r_share_wage  = cor(d_share, wage_growth, use = "complete.obs"),
+            r_share_media = cor(d_share, media_index_all, use = "complete.obs")))
+
+ggplot(change_df, aes(x = d_share, y = fct_reorder(major_group, d_share), fill = media_cat_all)) +
+  geom_col(width = 0.7) +
+  geom_vline(xintercept = 0, color = "grey30") +
+  geom_text(aes(label = sprintf("Pay %+.0f%%", wage_growth),
+                hjust = if_else(d_share >= 0, -0.1, 1.1)),
+            size = 3.3, color = "grey20") +
+  scale_x_continuous(expand = expansion(mult = 0.18)) +
+  scale_fill_manual(values = media_pal, name = "Media Verdict (2017–2024 Pooled)") +
+  labs(title = "Which Majors Gained and Lost Graduates, 2017 to 2024",
+       subtitle = "Labels show real median wage growth",
+       x = "Change in Share of Bachelor's Completions (Percentage Points)",
+       y = NULL, caption=src_caption) +theme_proj() +
+  guides(fill = guide_legend(title.position = "top", title.hjust = 0.5))
+```
+
+Students have a lot to consider when choosing a major, but by far income is one of the most highly considered variables. Comparing what the media says to what the true pay change is, the media seems to have a strong pull on what students pursue. Despite seeing an increase in median salary, humanities, public service and communications all saw much lower completions. All three of these fields were also not recommended by news outlets. Degrees in engineering and health fields, two of the most highly recommended majors from the media, saw huge bumps in completions, but pay went slightly down for both disciplines. Ultimately, the media seemed to correlate with student decisions more than the honest truth in salaries. 
+
+# Predictive Model
+
+### Figure 4: Train vs Test RMSE 
+
+```{r}
+set.seed(1)
+n_model <- 150000
+
+model_df <- earners %>%
+  filter(wkhp >= 35, wkwn >= 50) %>%   # full-time, full-year workers only
+  left_join(panel %>% select(major_group, time, comp_share, media_index),
+            by = c("major_group", "time")) %>%
+  mutate(media_covered = as.numeric(!is.na(media_index)),
+         media_index   = replace_na(media_index, 0),
+         comp_share    = replace_na(comp_share, 0),
+         log_wage      = log(wage_2024),
+         age_c         = (age - 40) / 10,
+         age_c2        = age_c^2,
+         year_f        = factor(time),
+         across(c(major_group, sex, race, hispanic, cow_group, state), factor)) %>%
+  slice_sample(n = min(nrow(.), n_model))
+
+model_formula <- ~ (major_group + sex + race + hispanic + cow_group + year_f +
+                      age_c + age_c2 + comp_share + media_index)^2 +
+  state + state:major_group +
+  major_group:sex:age_c + major_group:year_f:age_c +
+  media_covered
+
+x_all <- sparse.model.matrix(model_formula, data = model_df)[, -1]
+y_all <- model_df$log_wage
+
+# 10% evaluation sample, never touched during tuning
+eval_idx <- sample(nrow(x_all), size = 0.1 * nrow(x_all))
+x_train <- x_all[-eval_idx, ]; y_train <- y_all[-eval_idx]
+x_eval  <- x_all[eval_idx, ];  y_eval  <- y_all[eval_idx]
+
+cv_fit <- cv.glmnet(x_train, y_train, alpha = 1, nfolds = 5, type.measure = "mse")
+
+if (cv_fit$lambda.min == min(cv_fit$lambda)) {
+  warning("Optimal lambda is at the edge of the path; consider lambda.min.ratio = 1e-6.")
+}
+
+# Test RMSE: 5-fold CV error within the training set. Train RMSE: fit error on the training set.
+pred_train <- predict(cv_fit$glmnet.fit, newx = x_train)   # one column per lambda
+rmse_df <- tibble(lambda     = cv_fit$lambda,
+                  log_lambda = log10(cv_fit$lambda),
+                  Test       = sqrt(cv_fit$cvm),
+                  Train      = sqrt(colMeans((y_train - pred_train)^2))) %>%
+  pivot_longer(c(Train, Test), names_to = "sample", values_to = "rmse")
+
+best_lambda <- cv_fit$lambda.min
+best_point  <- rmse_df %>% filter(sample == "Test", lambda == best_lambda)
+
+y_low <- min(rmse_df$rmse) - 0.005
+y_top <- max(rmse_df$rmse) + 0.005   # zoom in on the region around the minimum
+
+ggplot(rmse_df, aes(x = log_lambda, y = rmse, color = sample)) +
+  geom_line(aes(linetype = sample), linewidth = 1) +
+  geom_vline(xintercept = log10(best_lambda), linetype = "dashed", color = "grey35") +
+  geom_point(data = best_point, size = 3.5, show.legend = FALSE) +
+  annotate("text", x = log10(best_lambda), y = y_top,
+           label = paste0("Optimal Lambda = ", signif(best_lambda, 2)),
+           hjust = -0.05, vjust = 1, size = 3.5, color = "grey20") +
+  scale_x_reverse() +   # smaller lambda = more complex, so complexity increases left to right
+  coord_cartesian(ylim = c(y_low, y_top)) +
+  scale_color_manual(values = c(Train = "#0072B2", Test = "#D55E00"),
+                     labels = c(Train = "Train", Test = "Test"),
+                     name = NULL) +
+  scale_linetype_manual(values = c(Train = "solid", Test = "22"),
+                        labels = c(Train = "Train", Test = "Test"),
+                        name = NULL) +
+  labs(title = "LASSO Model Train and Test RMSE",
+       subtitle = "Predicting log annual wage of bachelor's degree holders",
+       x = "Log10 of Lambda (Model Complexity Increases to the Right)",
+       y = "RMSE (Log Wage Units)") +
+  theme_proj()
+
+pred_eval  <- as.numeric(predict(cv_fit, newx = x_eval, s = "lambda.min"))
+rmse_eval  <- sqrt(mean((y_eval - pred_eval)^2))
+rmse_null  <- sqrt(mean((y_eval - mean(y_train))^2))  
+r2_eval     <- 1 - rmse_eval^2 / rmse_null^2
+pct_err     <- abs(exp(pred_eval - y_eval) - 1)
+p_within_25 <- mean(pct_err <= 0.25)
+
+beta_all  <- as.numeric(coef(cv_fit, s = "lambda.min"))
+intercept <- beta_all[1]
+beta      <- setNames(beta_all[-1], colnames(x_all))
+
+factor_vars <- c("major_group", "sex", "race", "hispanic", "cow_group", "year_f", "state")
+
+var_groups <- list(
+  "Major Group"                   = "major_group",
+  "State"                         = "state",
+  "Age"                           = c("age_c", "age_c2"),
+  "Sex"                           = "sex",
+  "Class of Worker"               = "cow_group",
+  "Race"                          = "race",
+  "Hispanic Origin"               = "hispanic",
+  "Survey Year"                   = "year_f",
+  "Graduate Supply of Major"      = "comp_share",
+  "Media Recommendation of Major" = c("media_index", "media_covered")
+)
+
+col_uses <- function(cols, v) {
+  map_lgl(str_split(cols, ":"), function(parts) {
+    any(if (v %in% factor_vars) startsWith(parts, v) else parts == v)
+  })
+}
+
+rmse_with <- function(b) sqrt(mean((y_eval - (as.numeric(x_eval %*% b) + intercept))^2))
+rmse_full <- rmse_with(beta)
+
+importance_df <- imap_dfr(var_groups, function(vars, label) {
+  drop_cols <- Reduce(`|`, map(vars, ~ col_uses(colnames(x_all), .x)))
+  b <- beta; b[drop_cols] <- 0
+  tibble(Variable = label,
+         `Nonzero Terms` = sum(beta[drop_cols] != 0),
+         `RMSE Increase` = rmse_with(b) - rmse_full)
+}) %>% arrange(desc(`RMSE Increase`))
+
+knitr::kable(importance_df, digits = 3,
+             caption = "Increase in Evaluation RMSE When Each Variable's Terms Are Removed")
+```
+
+
+The method used to predict annual wages, in log dollars, for full-time workers that hold a bachelor’s degree was a LASSO model that shrinks unimportant features to zero. The formula used in the model used several input variables including major group, sex, age, race, work type, state, and media recommendation, as well as a variety of interactions between these variables. The model was trained on a 90/10 train-test split. The final test error (RMSE) was 0.6216 with an optimal lambda value of 0.0009395734. Compared to just guessing the average wage of everyone resulted in an error of 0.6939, indicating that the model performs slightly better than predicting the average. The model explained about 20% of the variance in wages and was within 25% of the true annual wage for 40% of the testing sample population. After shrinking unimportant variables to zero, the variables that were deemed important by the model for predicting income were Hispanic origin, age, class of worker (government, non-profit, etc), race, sex, then major group. While the major group is included in this list of important predictors, it lies below a variety of other factors, indicating that the title on a student’s degree is not the sole predictor of future success and financial stability. Additionally, media recommendation adds almost nothing to the model, indicating that student's should not base their college and career aspirations on what the news thinks are worthy fields of study. 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

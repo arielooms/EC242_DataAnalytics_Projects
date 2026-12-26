@@ -1,0 +1,247 @@
+---
+title: "Project 3"
+author: "Ariel Ooms, Jaskrit Pahal, Garrett Winn"
+date: "2026-11-09"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+AI Disclosure: An LLM was used to help write part of the code in Part 2 to plot the data. An LLM was used in Part 4 to convert factor variables into integers to increase category level by 1. An LLM was used to check spelling and grammar errors in Part 5. 
+
+## 1. Data Processing
+
+```{r}
+library(tidyverse)
+library(patchwork)
+library(rpart)
+library(rpart.plot)
+library(skimr)
+recs <- read.csv('https://www.eia.gov/consumption/residential/data/2020/csv/recs2020_public_v7.csv')
+recs <- recs %>% select(-starts_with("Z"), -starts_with("NWEIGHT"), -starts_with("KWH"),
+                        -starts_with("BTU"), -starts_with("DOL"), -starts_with("CUFEET"), 
+                        -starts_with("GALLON"), -"TOTALBTUSPH",
+                        -"TOTALDOLSPH", -"TOTALBTUWTH", -"TOTALDOLWTH", -"TOTALBTUOTH",
+                        -"TOTALDOLOTH", -"TOTALDOL", -"DOEID" )
+
+#access all variables with a median whole number below 20
+#this will access all variables that need to be changed into factors
+p50_skim <- recs %>% 
+  skim() %>%
+  select(skim_variable, numeric.p50) %>%
+  filter(numeric.p50 %% 1 == 0 & numeric.p50 < 20)
+
+to_factor_variables <- as.list(unique(p50_skim$skim_variable))
+to_factor_variables_unlist <- unlist(to_factor_variables)
+
+recs <- recs %>% mutate(across(all_of(to_factor_variables_unlist), as.factor))
+
+recs <- recs %>% 
+  select(-c("MEDICALDEV", "EVCHRGHOME", "EVCHRGWKS", "EVCHRGBUS", "EVCHRGMUNI", 
+            "EVCHRGDLR", "EVCHRGHWY", "EVCHRGOTH", "EVHOMEAMT", "EVCHRGTYPE"))
+
+set.seed(2422025)
+eval_index <- sample(nrow(recs), size = 1000)
+final_eval_data   <- recs[eval_index, ]
+recs_removed_eval <- recs[-eval_index, ]
+
+num_obs <- nrow(recs_removed_eval)
+train_index <- sample(num_obs, size = trunc(0.50 * num_obs))
+train_data <- recs_removed_eval[train_index, ]
+test_data  <- recs_removed_eval[-train_index, ]
+```
+
+
+
+## 2. State Your Priors
+
+Our prediction is that three variables have a strong relationship with total energy use (TOTALBTU). The first is the square footage of the home (TOTSQFT_EN). A larger home has more space to heat, cool, and light, so we expect energy use to increase as square footage increases. The second is the number of household members (NHSLDMEM). If more people live in a home, there are more people using energy for things like showers, laundry, and electronics, so we expect households with more members to use more energy. The third variable is the number of windows (WINDOWS). Windows let heat escape in the winter and let heat in during the summer, so a house with more windows needs more energy to stay at a comfortable temperature. The graphs below support all three priors.
+
+
+```{r, echo=FALSE}
+## AI DISCLOSURE: An LLM was used to improve the plots by grouping variables and adding filters
+#TOTSQFT_EN
+sq_feet_p <- train_data %>%
+  mutate(size = round(TOTSQFT_EN / 500) * 500) %>% #creates a variable called size to then group by for plotting
+  group_by(size) %>%
+  filter(TOTSQFT_EN <= 6000) %>% #data doesn't get cut off the graph
+  summarize(avg = mean(TOTALBTU)) %>% #calculates the average BTU 
+  ggplot(aes(x = size, y = avg)) +
+  geom_line(color = "blue", linewidth=1) +
+  geom_point(color = "blue", size=3) +
+  labs(title = "Energy usage vs. Square Footage",
+       x = "Square Footage",
+       y = "Average Energy Use (Thousand BTU)") +
+  theme_classic() + theme(
+    panel.grid.major = element_line(color = "grey90", linewidth = 0.5)
+  )
+
+#NHSLDMEM:
+house_members_p <- train_data %>%
+  group_by(NHSLDMEM) %>%
+  summarize(avg = mean(TOTALBTU)) %>% #calculates the average BTU 
+  ggplot(aes(x = factor(NHSLDMEM), y = avg)) +
+  geom_col(fill = "blue", color="black") +
+  labs(title = "Energy Usage vs. Number of Household Members",
+       x = "Number of People",
+       y = "Average Energy Use (Thousand BTU)") +
+  theme_classic()
+
+#WINDOWS
+windows_p <- train_data %>%
+  group_by(WINDOWS) %>% #creates groups by number of windows category
+  summarize(avg = mean(TOTALBTU)) %>% #calculates the average BTU 
+  ggplot(aes(x = WINDOWS, y = avg)) +
+  geom_col(fill = "blue", color="black") +
+  labs(title = "Energy Usage vs. Number of Windows",
+       x = "Number of Windows",
+       y = "Average Energy Use (Thousand BTU)") +
+  theme_classic()
+
+
+sq_feet_p
+house_members_p 
+windows_p
+
+```
+
+
+## 3. Estimate a Model
+
+```{r, echo=FALSE}
+cp_values <- seq(from = 0.001, to = 0.007, length.out=50)
+
+
+treeList = lapply(cp_values, function(x){
+  rpart(TOTALBTU ~ ., data = train_data, cp = x)
+})
+
+
+calc_rmse = function(actual, predicted) {
+  sqrt(mean((actual - predicted) ^ 2))
+}
+energy_tst_pred = lapply(treeList, predict, test_data)
+energy_trn_pred = lapply(treeList, predict, train_data)
+rmse_energy_tst <- sapply(energy_tst_pred, calc_rmse, test_data$TOTALBTU)
+rmse_energy_trn <- sapply(energy_trn_pred, calc_rmse, train_data$TOTALBTU)
+
+energy_dataset_rmse_tst <- data.frame(
+  cp = cp_values,
+  rmse = rmse_energy_tst,
+  dataset = "test"
+)
+
+
+energy_dataset_rmse_trn <- data.frame(
+ cp = cp_values,
+ rmse = rmse_energy_trn,
+ dataset = "train"
+)
+
+
+energy_dataset_rmse_tst <- data.frame(
+  cp = cp_values,
+  test_rmse = rmse_energy_tst
+)
+
+
+energy_dataset_rmse_trn <- data.frame(
+ cp = cp_values,
+ train_rmse = rmse_energy_trn
+)
+
+
+energy_dataset <- merge(energy_dataset_rmse_trn, energy_dataset_rmse_tst, by="cp")
+
+knitr::kable(energy_dataset)
+
+min_test_rmse_index <- which.min(energy_dataset$test_rmse)
+cp_min_test_rmse <- energy_dataset$cp[min_test_rmse_index]
+rmse_min_test_rmse <- energy_dataset$test_rmse[min_test_rmse_index]
+
+ggplot(data=energy_dataset)  + geom_line(aes(x=cp, y=test_rmse, color="Test"), linewidth=1) + 
+  geom_line(aes(x=cp, y=train_rmse, color="Train"), linewidth=1) +
+  geom_point(data=energy_dataset[min_test_rmse_index, ], aes(x=cp, y=test_rmse), color="red", size=4) + 
+  geom_text(data=energy_dataset[min_test_rmse_index, ], aes(x=cp,y=test_rmse), label="Minimum Test RMSE (cp=0.003204082)", nudge_y=-700, nudge_x=-0.0004) +
+  scale_color_manual(values = c("Test"="blue", "Train"="orange")) +
+  labs(x="CP (increasing complexity)", y="RMSE (Thousand BTU)", title="RMSE vs Decision Tree Complexity", color="Dataset") + scale_x_reverse() +
+  theme(legend.position = "right") + theme_minimal() 
+
+best_model = rpart(TOTALBTU ~ ., data = train_data, cp = 0.003204082)
+
+```
+
+The model we have selected uses a complexity parameter (cp) of 0.003204082 which minimizes the test RMSE to 37399.08. This model was given all of the predictor variables as inputs, including the three we identified in part 2, but mainly relied on the square footage of the house, fuel for heating, and windows among a few others to form branches. We have selected this model as it takes into account all possible predictors of energy usage, uses a subset to create branches, and ends up minimizing test RMSE. 
+
+## 4. Evaluate the Model
+
+```{r, echo=FALSE}
+##AI DISCLOSURE: An LLM was used to convert the factored variables to levels so category could be increased by one
+energy_eval_pred <- predict(best_model, final_eval_data)
+rmse_energy_eval <- calc_rmse(final_eval_data$TOTALBTU, energy_eval_pred)
+cat("Validation Set RMSE: ", rmse_energy_eval)
+
+#check if increasing the number of household members by 1 increases energy consumption
+lv_NHSLDMEM <- levels(final_eval_data$NHSLDMEM) # accesses the levels of the household members variable
+
+final_eval_NHSLDMEM <- final_eval_data %>%
+  mutate(NHSLDMEM = factor(lv_NHSLDMEM[pmin(as.integer(NHSLDMEM) + 1, length(lv_NHSLDMEM))], #changes household members to an integer, then increases the number by 1
+                          levels = lv_NHSLDMEM))
+energy_eval_pred_house_mems <- predict(best_model, final_eval_NHSLDMEM)
+house_mem_avg_diff <- mean(energy_eval_pred_house_mems - energy_eval_pred)
+cat("Change in Average Energy Level with one additional household member: ", house_mem_avg_diff)
+
+#check if increasing the square footage by 10% increases energy consumption
+final_eval_sqft <- final_eval_data %>%
+  mutate(TOTSQFT_EN = TOTSQFT_EN * 1.1)
+energy_eval_pred_sqft <- predict(best_model, final_eval_sqft)
+sqft_avg_diff <- mean(energy_eval_pred_sqft - energy_eval_pred)
+cat("Change in Average Energy Level with 10% increase in square footage: ", sqft_avg_diff)
+
+#check if increasing the number of windows by 1 category level increases energy consumption
+## LLM was used to increase the number of windows by 1 category level since windows is a factored variable
+lv <- levels(final_eval_data$WINDOWS) # accesses the levels of the windows variable
+
+final_eval_windows <- final_eval_data %>%
+  mutate(WINDOWS = factor(lv[pmin(as.integer(WINDOWS) + 1, length(lv))], #changes windows to an integer, then increases the number by 1
+                          levels = lv))
+
+energy_eval_pred_windows <- predict(best_model, final_eval_windows)
+window_avg_diff <- mean(energy_eval_pred_windows - energy_eval_pred)
+cat("Change in Average Energy Level with 1 level category increase in number of windows: ", window_avg_diff)
+```
+
+The RMSE on the final evaluation dataset was 41064.47 thousand BTU. 
+
+After increasing the number of household members by 1, the average energy consumption in thousands of BTU did not change because the model we used never split based on the number of household members. This does not match our prior predictions that an increase in the number of household members would result in higher total energy consumption. The model used other variables it found to be more important in determining energy usage. 
+
+After increasing the square footage of each home by 10%, the average energy consumption in thousands of BTU also increased by 133.0818 which matches our prior expectation that a larger house with more square footage would correlate with an increase in energy consumption, although this is a weaker association than we expected. 
+
+After increasing the number of windows by 1 category level, the average energy consumption in thousands of BTU also increased by 2897.468 which matches our prior expectation that more windows would correlate with an increase in energy consumption since windows let heat escape faster.
+
+
+## 5. Data and Hypotheses
+
+We chose the Centers for Disease Control and Prevention's (CDC) census tract level particulate matter below 2.5 micrometers (PM2.5) data set, which gives daily predicted PM2.5 concentrations for every census tract, focusing on Michigan census tracts from 2016–2020.
+(https://data.cdc.gov/Environmental-Health-Toxicology/Daily-Census-Tract-Level-PM2-5-Concentrations-2016/96sd-hxdt/about_data)
+
+**H1: Census tracts in Wayne County have higher average annual PM2.5 concentrations than census tracts in the rest of Michigan.**
+
+We would test this by comparing the average annual PM2.5 of Wayne County tracts with that of all other counties. Wayne County includes the city of Detroit, which has dense traffic, major highways, and heavy industrial practices, all of which can be sources of pollution. Anyone who lives in Michigan, especially Detroit residents, would be interested in these results since they could help start a focus on pollution reduction efforts, specifically if efforts need to emphasize urban centers and this could benefit residents since long term PM2.5 exposure is linked to respiratory illness. 
+
+**H2: PM2.5 concentrations in Michigan census tracts were lower during the spring 2020 COVID-19 lockdown than during the same months in 2019.**
+
+We would test this by comparing each tract's average PM2.5 from March through May 2020 with the same months in 2019, then comparing the declines in urban tracts like Wayne County and rural tracts like Huron County. This would be interesting to see since the result would show how much of Michigan's PM2.5 comes from everyday activity like driving, construction, and commercial activity, and whether policies should focus on regulating different industries.
+
+**H3 (Prediction): PM2.5 concentrations in Michigan are higher in the summer season than the rest of the year.**
+
+The variable predicted would be each tract's average PM2.5 concentration for each season. Predictors would include the season, the tract's county, and its location. This could be of interest to people planning trips or those who work outdoors frequently because knowing when and where air quality is likely to be worst would help plan or limit certain activities during high risk times of year.
+
+
+
+
+
